@@ -12,6 +12,7 @@
 // comes back with are kept so a later quote can name that message.
 // Protocol ported from dsh-im (MIT, see NOTICE).
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
+import { toPlain } from '../format.js'
 import {
   detectImageMediaType, discardBody, FILE_LIMIT, IMAGE_LIMIT,
   isHttpUrl, mediaSignal, readCappedBytes,
@@ -454,7 +455,9 @@ export default {
 
     return {
       send: async (chat, { text }) => {
-        const chunks = chunk(String(text ?? ''), TEXT_LIMIT)
+        // WeChat shows a text message literally, so Markdown markers would reach the
+        // user as ** and backticks. Flatten first, then cut the plain text.
+        const chunks = chunk(toPlain(String(text ?? '')), TEXT_LIMIT)
         const contextToken = contextTokens()[chat.key]
         let messageId
         const ids = []
@@ -463,14 +466,26 @@ export default {
         const parts = []
         for (const chunkText of chunks) {
           const clientId = `ds-bot-${randomBytes(8).toString('hex')}`
-          const answer = await call('sendmessage', {
-            msg: {
-              from_user_id: '', to_user_id: chat.key, client_id: clientId,
-              message_type: 2, message_state: 2,
-              item_list: [{ type: 1, text_item: { text: chunkText } }],
-              ...(contextToken ? { context_token: contextToken } : {}),
-            },
-          })
+          let answer
+          try {
+            answer = await call('sendmessage', {
+              msg: {
+                from_user_id: '', to_user_id: chat.key, client_id: clientId,
+                message_type: 2, message_state: 2,
+                item_list: [{ type: 1, text_item: { text: chunkText } }],
+                ...(contextToken ? { context_token: contextToken } : {}),
+              },
+            })
+          } catch (error) {
+            // A timeout cannot tell whether WeChat accepted this chunk. Mark it unknown
+            // so the host drops the job instead of resending the whole reply and
+            // duplicating the chunks that already went out.
+            if (error?.timeout === true) {
+              error.unknown = true
+              if (parts.length > 0) error.parts = parts
+            }
+            throw error
+          }
           if (Number(answer.ret) !== 0 && answer.ret !== undefined) {
             // WeChat may already have accepted earlier chunks. Hand them back on
             // the error so the host can still remember them for quoted replies:
@@ -646,7 +661,11 @@ const chunk = (text, limit) => {
     const before = rest.charCodeAt(at - 1)
     if (at > 1 && before >= 0xd800 && before <= 0xdbff) at -= 1
     chunks.push(rest.slice(0, at))
-    rest = rest.slice(at).replace(/^\s+/, '')
+    // Drop the separator whitespace, but keep the indentation of the next line: a
+    // plain-text code block cut here must not lose its leading spaces.
+    const next = rest.slice(at)
+    const lead = /^[ \t\r\n]*\n/.exec(next)
+    rest = lead === null ? next.replace(/^[ \t]+/, '') : next.slice(lead[0].length)
   }
   return chunks
 }

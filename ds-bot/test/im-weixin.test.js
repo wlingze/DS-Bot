@@ -182,6 +182,40 @@ test('send goes through sendmessage with the stored context_token, chunked at th
   assert.equal(ids.length, sends.length)
 })
 
+test('send flattens Markdown to plain text before it reaches WeChat', async (t) => {
+  const fake = await fakeIlink()
+  const runtime = { cursor: 'c1', contextTokens: { u1: 'tok-u1' } }
+  fake.replies.updates = { ret: 0, msgs: [], get_updates_buf: 'c1' }
+  const handle = weixin.connect(FIELDS, env(fake, runtime), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.calls.some(call => call.path === '/ilink/bot/getupdates'))
+  const text = '**bold** and `code`\n\n- one\n- two\n\n```js\nconst x = 1\n```\n\n[link](https://example.com)'
+  const { parts } = await handle.send({ key: 'u1', kind: 'direct' }, { text })
+  const sends = fake.calls.filter(call => call.path === '/ilink/bot/sendmessage')
+  assert.equal(sends.length, 1)
+  const sent = sends[0].params.msg.item_list[0].text_item.text
+  assert.equal(sent, 'bold and code\n- one\n- two\nconst x = 1\nlink (https://example.com)')
+  assert.ok(!sent.includes('**'), 'bold markers are gone')
+  assert.ok(!sent.includes('`'), 'code markers are gone')
+  assert.equal(parts[0].text, sent, 'the remembered part is the plain text that was sent')
+})
+
+test('send measures the plain text, not the Markdown, against the chunk limit', async (t) => {
+  const fake = await fakeIlink()
+  const runtime = { cursor: 'c1', contextTokens: { u1: 'tok-u1' } }
+  fake.replies.updates = { ret: 0, msgs: [], get_updates_buf: 'c1' }
+  const handle = weixin.connect(FIELDS, env(fake, runtime), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.calls.some(call => call.path === '/ilink/bot/getupdates'))
+  // 1799 characters plus the two bold markers: chunking the Markdown first would
+  // split this into 1800 + 1, while the plain text fits in one message.
+  const { parts } = await handle.send({ key: 'u1', kind: 'direct' }, { text: `**${'a'.repeat(1799)}**` })
+  const sends = fake.calls.filter(call => call.path === '/ilink/bot/sendmessage')
+  assert.equal(sends.length, 1, 'one message for 1799 plain characters')
+  assert.equal(sends[0].params.msg.item_list[0].text_item.text, 'a'.repeat(1799))
+  assert.equal(parts.length, 1)
+})
+
 test('a quoted reply carries the ids in protocol order and the text the platform kept', async (t) => {
   const fake = await fakeIlink()
   const messages = []
@@ -244,6 +278,38 @@ test('a refused send is permanent, and the auth header carries the token', async
   await assert.rejects(() => handle.send({ key: 'u1', kind: 'direct' }, { text: 'late' }),
     error => error.permanent === true && /window/.test(error.message))
   assert.equal(fake.calls[0].auth, 'Bearer wx-tok')
+})
+
+test('a send timeout is unknown, so a retry cannot duplicate the reply', async (t) => {
+  const fake = await fakeIlink()
+  const runtime = { cursor: 'c1', contextTokens: { u1: 'tok-u1' } }
+  fake.replies.updates = { ret: 0, msgs: [], get_updates_buf: 'c1' }
+  let sendCount = 0
+  const base = env(fake, runtime)
+  const watched = {
+    ...base,
+    fetch: (...args) => {
+      if (String(args[0]).includes('/ilink/bot/sendmessage')) {
+        sendCount += 1
+        // The first chunk reaches WeChat; the second one never gets an answer.
+        if (sendCount === 2) return Promise.reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+      }
+      return globalThis.fetch(...args)
+    },
+  }
+  const handle = weixin.connect(FIELDS, watched, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.calls.some(call => call.path === '/ilink/bot/getupdates'))
+  await assert.rejects(
+    () => handle.send({ key: 'u1', kind: 'direct' }, { text: 'A'.repeat(1800) + 'B'.repeat(80) }),
+    error => {
+      assert.equal(error.timeout, true)
+      assert.equal(error.unknown, true, 'the host must not resend a reply whose delivery is unknown')
+      assert.equal(error.parts.length, 1, 'the accepted chunk is still returned for quoting')
+      assert.equal(error.parts[0].text, 'A'.repeat(1800))
+      return true
+    },
+  )
 })
 
 test('a failed later chunk returns the accepted chunks on the error', async (t) => {
@@ -642,4 +708,19 @@ test('a chunk never ends on half an emoji', async (t) => {
     assert.ok(!/[\uD800-\uDBFF]$/.test(part.text), 'a chunk must not end on a lone high surrogate')
     assert.ok(!/^[\uDC00-\uDFFF]/.test(part.text), 'a chunk must not start on a lone low surrogate')
   }
+})
+
+test('a chunk keeps the indentation of a plain-text code block', async (t) => {
+  const fake = await fakeIlink()
+  const runtime = { cursor: 'c1', contextTokens: { u1: 'tok-u1' } }
+  fake.replies.updates = { ret: 0, msgs: [], get_updates_buf: 'c1' }
+  const handle = weixin.connect(FIELDS, env(fake, runtime), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.calls.some(call => call.path === '/ilink/bot/getupdates'))
+  // The cut lands on the newline just before an indented line. Dropping all whitespace
+  // after the cut would leave that line flush left and flatten the code block.
+  const tail = `    indented line\n${'b'.repeat(50)}`
+  const { parts } = await handle.send({ key: 'u1', kind: 'direct' }, { text: `${'a'.repeat(1799)}\n${tail}` })
+  assert.equal(parts.length, 2)
+  assert.equal(parts[1].text, tail)
 })
