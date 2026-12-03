@@ -27,6 +27,9 @@ const CDN_HOSTS = new Set([
 ])
 const BOT_TYPE = '3'
 const TEXT_LIMIT = 1800
+// Chunks WeChat already took, by reply job: a retry of the same job resumes after
+// them instead of posting them a second time. Same shape as the QQ adapter.
+const delivered = new WeakMap()
 const POLL_TIMEOUT_MS = 35_000
 const CONTEXT_TOKENS_MAX = 500
 const ILINK_APP_ID = 'bot'
@@ -454,17 +457,20 @@ export default {
     void startSession()
 
     return {
-      send: async (chat, { text }) => {
+      send: async (chat, job) => {
+        const text = String(job.text ?? '')
         // WeChat shows a text message literally, so Markdown markers would reach the
         // user as ** and backticks. Flatten first, then cut the plain text.
-        const chunks = chunk(toPlain(String(text ?? '')), TEXT_LIMIT)
+        const chunks = chunk(toPlain(text), TEXT_LIMIT)
         const contextToken = contextTokens()[chat.key]
-        let messageId
-        const ids = []
+        const done = delivered.get(job)?.text === text ? delivered.get(job) : undefined
+        let messageId = done?.messageId
+        const ids = done ? [...done.ids] : []
         // A long reply goes out as several WeChat messages with an id each, so a
         // quote names one chunk: keep every chunk's ids next to its own text.
-        const parts = []
-        for (const chunkText of chunks) {
+        const parts = done ? done.parts.map(part => ({ ids: [...part.ids], text: part.text })) : []
+        for (const [index, chunkText] of chunks.entries()) {
+          if (index < parts.length) continue
           const clientId = `ds-bot-${randomBytes(8).toString('hex')}`
           let answer
           try {
@@ -500,7 +506,9 @@ export default {
             addId(partIds, id)
           }
           parts.push({ ids: partIds, text: chunkText })
+          delivered.set(job, { text, ids, parts, messageId })
         }
+        delivered.delete(job)
         return { messageId, ids, parts }
       },
       sendImage: async (chat, image) => {

@@ -312,6 +312,45 @@ test('a send timeout is unknown, so a retry cannot duplicate the reply', async (
   )
 })
 
+test('a retried reply sends only the chunks WeChat did not take', async (t) => {
+  const fake = await fakeIlink()
+  const runtime = { cursor: 'c1', contextTokens: { u1: 'tok-u1' } }
+  fake.replies.updates = { ret: 0, msgs: [], get_updates_buf: 'c1' }
+  let attempts = 0
+  const base = env(fake, runtime)
+  const watched = {
+    ...base,
+    fetch: (...args) => {
+      if (String(args[0]).includes('/ilink/bot/sendmessage')) {
+        attempts += 1
+        // A 5xx is retryable: the host will hand the same job back.
+        if (attempts === 2) return Promise.resolve(new Response('server error', { status: 500 }))
+      }
+      return globalThis.fetch(...args)
+    },
+  }
+  const handle = weixin.connect(FIELDS, watched, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.calls.some(call => call.path === '/ilink/bot/getupdates'))
+  const job = { text: 'A'.repeat(1800) + 'B'.repeat(80) }
+  await assert.rejects(() => handle.send({ key: 'u1', kind: 'direct' }, job), error => {
+    assert.notEqual(error.permanent, true, 'a 5xx stays retryable')
+    assert.notEqual(error.unknown, true)
+    return true
+  })
+  const sent = await handle.send({ key: 'u1', kind: 'direct' }, job)
+  const sends = fake.calls.filter(call => call.path === '/ilink/bot/sendmessage')
+  assert.equal(attempts, 3, 'a, failed b, b')
+  assert.equal(sends.length, 2, 'the first chunk is not posted again')
+  assert.equal(sent.parts.length, 2)
+  assert.equal(sent.parts.map(part => part.text).join(''), job.text)
+  assert.equal(sent.ids.length, 2)
+  // A finished job starts over if it is ever sent again.
+  await handle.send({ key: 'u1', kind: 'direct' }, job)
+  assert.equal(attempts, 5)
+  assert.equal(fake.calls.filter(call => call.path === '/ilink/bot/sendmessage').length, 4)
+})
+
 test('a failed later chunk returns the accepted chunks on the error', async (t) => {
   const fake = await fakeIlink()
   const runtime = { cursor: 'c1', contextTokens: { u1: 'tok-u1' } }
