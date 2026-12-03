@@ -11,6 +11,9 @@ import { discardBody, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes } fr
 import { retryDelay, retryWait } from './retry.js'
 
 const TEXT_LIMIT = 4000
+// Chunks Feishu already took, by reply job: a retry of the same job resumes after
+// them instead of posting them a second time. Same shape as the QQ adapter.
+const delivered = new WeakMap()
 const SOCKET_TIMEOUT = 30_000
 const PARTS_TTL_MS = 30_000
 const PARTS_MAX = 500
@@ -463,20 +466,27 @@ export default {
     })
 
     return {
-      send: async (chat, { text, buttons }) => {
-        const chunks = chunkMarkdown(String(text ?? ''), TEXT_LIMIT)
-        let messageId
+      send: async (chat, job) => {
+        const text = String(job.text ?? '')
+        const chunks = chunkMarkdown(text, TEXT_LIMIT)
+        const done = delivered.get(job)?.text === text ? delivered.get(job) : undefined
+        let count = done?.count ?? 0
+        let messageId = done?.messageId
         for (const [index, chunk] of chunks.entries()) {
-          const interactive = buttons !== undefined && index === chunks.length - 1
+          if (index < count) continue
+          const interactive = job.buttons !== undefined && index === chunks.length - 1
           const sent = await rest('/open-apis/im/v1/messages?receive_id_type=chat_id', {
             body: {
               receive_id: chat.key,
               msg_type: interactive ? 'interactive' : 'text',
-              content: interactive ? card(chunk, buttons) : JSON.stringify({ text: chunk }),
+              content: interactive ? card(chunk, job.buttons) : JSON.stringify({ text: chunk }),
             },
           })
           messageId = String(sent?.data?.message_id ?? messageId ?? '')
+          count = index + 1
+          delivered.set(job, { text, count, messageId })
         }
+        delivered.delete(job)
         return { messageId }
       },
       sendImage: async (chat, image) => {
@@ -510,9 +520,12 @@ export default {
         return { messageId: String(sent?.data?.message_id ?? '') }
       },
       edit: async (chat, messageId, { text, buttons }) => {
+        // Count code points, not UTF-16 units: a slice at the limit must not leave
+        // half of an astral character in the card.
+        const content = Array.from(toMarkdown(text)).slice(0, TEXT_LIMIT).join('')
         await rest(`/open-apis/im/v1/messages/${messageId}`, {
           method: 'PATCH',
-          body: { msg_type: 'interactive', content: card(toMarkdown(text).slice(0, TEXT_LIMIT), buttons) },
+          body: { msg_type: 'interactive', content: card(content, buttons) },
         })
       },
       stop: () => {

@@ -326,6 +326,21 @@ test('send posts text and an interactive card, edit patches the message', async 
   assert.equal(patchedCard.body.elements.length, 1)
 })
 
+test('edit keeps an astral character whole at the length limit', async (t) => {
+  const fake = await fakeFeishu()
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  await until(() => fake.calls.some(call => call.path === '/open-apis/bot/v3/info'))
+  const text = `${'a'.repeat(3999)}\u{1F600}`
+  await handle.edit({ key: 'oc_1', kind: 'direct' }, 'om_9', { text, buttons: [] })
+  const patch = fake.calls.find(call => call.method === 'PATCH' && call.path === '/open-apis/im/v1/messages/om_9')
+  const content = JSON.parse(patch.params.content).body.elements[0].content
+  assert.equal(content, text, 'the emoji is not cut in half')
+  assert.equal(Array.from(content).length, 4000)
+  assert.ok(!/[\uD800-\uDBFF]$/.test(content), 'no lone high surrogate')
+})
+
 test('send drops blank lines at the start and end of the text', async (t) => {
   const fake = await fakeFeishu()
   const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
@@ -337,6 +352,42 @@ test('send drops blank lines at the start and end of the text', async (t) => {
   assert.equal(posts.length, 1)
   assert.equal(posts[0].params.msg_type, 'text')
   assert.equal(JSON.parse(posts[0].params.content).text, 'first\n\nsecond')
+})
+
+test('a retried reply posts only the chunks Feishu did not take', async (t) => {
+  const fake = await fakeFeishu()
+  const base = env(fake)
+  let posts = 0
+  const watched = {
+    ...base,
+    fetch: (url, init) => {
+      if (String(url).startsWith(`${fake.api}/open-apis/im/v1/messages?`) && init?.method === 'POST') {
+        posts += 1
+        // A service-side refusal that the host may retry; the second chunk is the
+        // one that fails, so the first chunk has already reached Feishu.
+        if (posts === 2) {
+          return Promise.resolve(new Response(JSON.stringify({ code: 99991400, msg: 'too many requests' }), {
+            status: 200, headers: { 'content-type': 'application/json' },
+          }))
+        }
+      }
+      return globalThis.fetch(url, init)
+    },
+  }
+  const handle = feishu.connect(FIELDS, watched, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  await until(() => fake.calls.some(call => call.path === '/open-apis/bot/v3/info'))
+  const job = { text: `${'a'.repeat(3000)}\n\n${'b'.repeat(3000)}\n\n${'c'.repeat(3000)}` }
+  await assert.rejects(() => handle.send({ key: 'oc_1', kind: 'direct' }, job))
+  // The IM queue keeps the failed job and Try again hands the same one back.
+  await handle.send({ key: 'oc_1', kind: 'direct' }, job)
+  const postsSent = fake.calls.filter(call => call.path.startsWith('/open-apis/im/v1/messages?'))
+  assert.equal(posts, 4, 'four attempts: a, failed b, b, c')
+  assert.deepEqual(postsSent.map(call => JSON.parse(call.params.content).text.trim()[0]), ['a', 'b', 'c'])
+  // A finished job starts over if it is ever sent again.
+  await handle.send({ key: 'oc_1', kind: 'direct' }, job)
+  assert.equal(fake.calls.filter(call => call.path.startsWith('/open-apis/im/v1/messages?')).length, 6)
 })
 
 test('a dropped socket rediscovers the endpoint while OpenAPI calls still renew expired tokens', async (t) => {
